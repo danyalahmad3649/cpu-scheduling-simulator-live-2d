@@ -1,0 +1,12 @@
+# Microsoft Word documents
+*.doc
+*.docx
+*.docm
+
+# Microsoft PowerPoint presentations
+*.ppt
+*.pptx
+*.pptm
+
+# Temporary Office lock files (created when a file is open)
+~$*

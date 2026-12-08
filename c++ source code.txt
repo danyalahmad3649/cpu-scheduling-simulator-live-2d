@@ -1,0 +1,891 @@
+
+#include <iostream>
+#include <vector>
+#include <string>
+#include <algorithm>
+#include <queue>
+#include <iomanip>
+#include <limits>
+#include <fstream>
+#include <thread>
+#include <chrono>
+
+using namespace std;
+
+// =====================================================
+// DATA STRUCTURES
+// =====================================================
+
+struct Process {
+    string id;
+    int arrival, burst, priority, order;
+    int remaining = 0;
+    int firstStart = -1;
+    int completion = 0;
+    int turnaround = 0;
+    int waiting = 0;
+    int response = 0;
+};
+
+struct Slice {
+    string pid;
+    int start, end;
+};
+
+struct Result {
+    string algorithm;
+    vector<Process> processes;
+    vector<Slice> timeline;
+    double avgWT = 0;
+    double avgTAT = 0;
+    double avgRT = 0;
+    double utilization = 0;
+    int totalTime = 0;
+    int busyTime = 0;
+    int idleTime = 0;
+    int contextSwitches = 0;
+};
+
+// =====================================================
+// GLOBAL DATA
+// =====================================================
+
+vector<Process> processes;
+vector<Result> history;
+
+// =====================================================
+// INPUT VALIDATION
+// =====================================================
+
+int getInt(string message, int minimum = 0) {
+    int value;
+
+    while (true) {
+        cout << message;
+
+        if (cin >> value && value >= minimum)
+            return value;
+
+        cout << "Invalid input. Try again.\n";
+        cin.clear();
+        cin.ignore(numeric_limits<streamsize>::max(), '\n');
+    }
+}
+
+string getString(string message) {
+    string value;
+
+    cout << message;
+    cin >> value;
+
+    return value;
+}
+
+// =====================================================
+// PROCESS MANAGEMENT
+// =====================================================
+
+void addProcess() {
+    Process p;
+
+    p.id = getString("Process ID: ");
+
+    for (const auto& x : processes) {
+        if (x.id == p.id) {
+            cout << "Process ID already exists!\n";
+            return;
+        }
+    }
+
+    p.arrival = getInt("Arrival Time: ");
+    p.burst = getInt("Burst Time (minimum 1): ", 1);
+    p.priority = getInt("Priority: ");
+
+    p.order = processes.size();
+
+    processes.push_back(p);
+
+    cout << "Process added successfully!\n";
+}
+
+void viewProcesses() {
+    if (processes.empty()) {
+        cout << "No processes available.\n";
+        return;
+    }
+
+    cout << "\n";
+    cout << left
+         << setw(12) << "Process"
+         << setw(15) << "Arrival"
+         << setw(15) << "Burst"
+         << setw(15) << "Priority" << "\n";
+
+    cout << string(57, '-') << "\n";
+
+    for (const auto& p : processes) {
+        cout << left
+             << setw(12) << p.id
+             << setw(15) << p.arrival
+             << setw(15) << p.burst
+             << setw(15) << p.priority << "\n";
+    }
+}
+
+void deleteProcess() {
+    string id = getString("Enter Process ID to delete: ");
+
+    auto it = find_if(
+        processes.begin(), processes.end(),
+        [&](const Process& p) {
+            return p.id == id;
+        }
+    );
+
+    if (it == processes.end()) {
+        cout << "Process not found.\n";
+        return;
+    }
+
+    processes.erase(it);
+
+    for (int i = 0; i < (int)processes.size(); i++)
+        processes[i].order = i;
+
+    cout << "Process deleted successfully.\n";
+}
+
+void editProcess() {
+    string id = getString("Enter Process ID to edit: ");
+
+    for (auto& p : processes) {
+        if (p.id == id) {
+            p.arrival = getInt("New Arrival Time: ");
+            p.burst = getInt("New Burst Time: ", 1);
+            p.priority = getInt("New Priority: ");
+
+            cout << "Process updated successfully.\n";
+            return;
+        }
+    }
+
+    cout << "Process not found.\n";
+}
+
+// =====================================================
+// SHARED RESULT CALCULATIONS
+// =====================================================
+
+void calculateMetrics(Result& r) {
+    int n = r.processes.size();
+
+    if (n == 0)
+        return;
+
+    for (auto& p : r.processes) {
+        p.turnaround = p.completion - p.arrival;
+        p.waiting = p.turnaround - p.burst;
+        p.response = p.firstStart - p.arrival;
+
+        r.avgWT += p.waiting;
+        r.avgTAT += p.turnaround;
+        r.avgRT += p.response;
+    }
+
+    r.avgWT /= n;
+    r.avgTAT /= n;
+    r.avgRT /= n;
+
+    r.totalTime = r.timeline.empty()
+        ? 0 : r.timeline.back().end;
+
+    for (const auto& s : r.timeline) {
+        if (s.pid == "IDLE")
+            r.idleTime += s.end - s.start;
+        else
+            r.busyTime += s.end - s.start;
+    }
+
+    r.utilization = r.totalTime > 0
+        ? (double)r.busyTime / r.totalTime * 100 : 0;
+
+    for (int i = 1; i < (int)r.timeline.size(); i++) {
+        if (r.timeline[i].pid != "IDLE" &&
+            r.timeline[i - 1].pid != "IDLE" &&
+            r.timeline[i].pid != r.timeline[i - 1].pid) {
+            r.contextSwitches++;
+        }
+    }
+}
+
+// =====================================================
+// NON-PREEMPTIVE SHARED ENGINE
+// =====================================================
+
+Result nonPreemptive(
+    const vector<Process>& input,
+    string name,
+    int mode
+) {
+    Result r;
+    r.algorithm = name;
+    r.processes = input;
+
+    vector<bool> done(input.size(), false);
+
+    int time = 0;
+    int finished = 0;
+    int n = input.size();
+
+    while (finished < n) {
+        int selected = -1;
+
+        for (int i = 0; i < n; i++) {
+            const auto& p = r.processes[i];
+
+            if (done[i] || p.arrival > time)
+                continue;
+
+            bool better = selected == -1;
+
+            if (selected != -1) {
+                const auto& q = r.processes[selected];
+
+                if (mode == 0) {
+                    better =
+                        p.arrival < q.arrival ||
+                        (p.arrival == q.arrival &&
+                         p.order < q.order);
+                }
+                else if (mode == 1) {
+                    better =
+                        p.burst < q.burst ||
+                        (p.burst == q.burst &&
+                         (p.arrival < q.arrival ||
+                          (p.arrival == q.arrival &&
+                           p.order < q.order)));
+                }
+                else {
+                    better =
+                        p.priority < q.priority ||
+                        (p.priority == q.priority &&
+                         (p.arrival < q.arrival ||
+                          (p.arrival == q.arrival &&
+                           p.order < q.order)));
+                }
+            }
+
+            if (better)
+                selected = i;
+        }
+
+        if (selected == -1) {
+            int nextArrival = numeric_limits<int>::max();
+
+            for (int i = 0; i < n; i++) {
+                if (!done[i])
+                    nextArrival = min(
+                        nextArrival, r.processes[i].arrival
+                    );
+            }
+
+            r.timeline.push_back(
+                {"IDLE", time, nextArrival}
+            );
+
+            time = nextArrival;
+            continue;
+        }
+
+        auto& p = r.processes[selected];
+
+        p.firstStart = time;
+
+        int start = time;
+        time += p.burst;
+
+        p.completion = time;
+
+        r.timeline.push_back(
+            {p.id, start, time}
+        );
+
+        done[selected] = true;
+        finished++;
+    }
+
+    calculateMetrics(r);
+    return r;
+}
+
+// =====================================================
+// FCFS
+// =====================================================
+
+Result FCFS() {
+    return nonPreemptive(
+        processes, "FCFS", 0
+    );
+}
+
+// =====================================================
+// SJF
+// =====================================================
+
+Result SJF() {
+    return nonPreemptive(
+        processes, "SJF", 1
+    );
+}
+
+// =====================================================
+// PRIORITY NON-PREEMPTIVE
+// =====================================================
+
+Result PriorityNP() {
+    return nonPreemptive(
+        processes, "Priority Non-preemptive", 2
+    );
+}
+
+// =====================================================
+// PREEMPTIVE SHARED ENGINE
+// =====================================================
+
+Result preemptive(
+    const vector<Process>& input,
+    string name,
+    int mode
+) {
+    Result r;
+    r.algorithm = name;
+    r.processes = input;
+
+    for (auto& p : r.processes)
+        p.remaining = p.burst;
+
+    int time = 0;
+    int finished = 0;
+    int n = r.processes.size();
+    int running = -1;
+
+    while (finished < n) {
+        int selected = -1;
+
+        for (int i = 0; i < n; i++) {
+            auto& p = r.processes[i];
+
+            if (p.remaining <= 0 || p.arrival > time)
+                continue;
+
+            bool better = selected == -1;
+
+            if (selected != -1) {
+                auto& q = r.processes[selected];
+
+                if (mode == 0) {
+                    better =
+                        p.remaining < q.remaining ||
+                        (p.remaining == q.remaining &&
+                         (i == running ||
+                          (selected != running &&
+                           (p.arrival < q.arrival ||
+                            (p.arrival == q.arrival &&
+                             p.order < q.order)))));
+                }
+                else {
+                    better =
+                        p.priority < q.priority ||
+                        (p.priority == q.priority &&
+                         (i == running ||
+                          (selected != running &&
+                           (p.arrival < q.arrival ||
+                            (p.arrival == q.arrival &&
+                             p.order < q.order)))));
+                }
+            }
+
+            if (better)
+                selected = i;
+        }
+
+        if (selected == -1) {
+            int nextArrival = numeric_limits<int>::max();
+
+            for (const auto& p : r.processes) {
+                if (p.remaining > 0)
+                    nextArrival = min(nextArrival, p.arrival);
+            }
+
+            r.timeline.push_back(
+                {"IDLE", time, nextArrival}
+            );
+
+            time = nextArrival;
+            running = -1;
+            continue;
+        }
+
+        auto& p = r.processes[selected];
+
+        if (p.firstStart == -1)
+            p.firstStart = time;
+
+        int start = time;
+
+        time++;
+        p.remaining--;
+
+        if (!r.timeline.empty() &&
+            r.timeline.back().pid == p.id &&
+            r.timeline.back().end == start) {
+            r.timeline.back().end = time;
+        } else {
+            r.timeline.push_back(
+                {p.id, start, time}
+            );
+        }
+
+        running = selected;
+
+        if (p.remaining == 0) {
+            p.completion = time;
+            finished++;
+            running = -1;
+        }
+    }
+
+    calculateMetrics(r);
+    return r;
+}
+
+// =====================================================
+// SRTF
+// =====================================================
+
+Result SRTF() {
+    return preemptive(
+        processes, "SRTF", 0
+    );
+}
+
+// =====================================================
+// PRIORITY PREEMPTIVE
+// =====================================================
+
+Result PriorityP() {
+    return preemptive(
+        processes, "Priority Preemptive", 1
+    );
+}
+
+// =====================================================
+// ROUND ROBIN
+// =====================================================
+
+Result RoundRobin(int quantum) {
+    Result r;
+    r.algorithm = "Round Robin";
+    r.processes = processes;
+
+    for (auto& p : r.processes)
+        p.remaining = p.burst;
+
+    vector<int> order(r.processes.size());
+
+    for (int i = 0; i < (int)order.size(); i++)
+        order[i] = i;
+
+    stable_sort(
+        order.begin(), order.end(),
+        [&](int a, int b) {
+            return r.processes[a].arrival <
+                   r.processes[b].arrival;
+        }
+    );
+
+    queue<int> ready;
+
+    int time = 0;
+    int next = 0;
+    int finished = 0;
+    int n = r.processes.size();
+
+    auto enqueueArrivals = [&]() {
+        while (next < n &&
+               r.processes[order[next]].arrival <= time) {
+            ready.push(order[next++]);
+        }
+    };
+
+    while (finished < n) {
+        enqueueArrivals();
+
+        if (ready.empty()) {
+            int nextArrival =
+                r.processes[order[next]].arrival;
+
+            r.timeline.push_back(
+                {"IDLE", time, nextArrival}
+            );
+
+            time = nextArrival;
+            continue;
+        }
+
+        int i = ready.front();
+        ready.pop();
+
+        auto& p = r.processes[i];
+
+        if (p.firstStart == -1)
+            p.firstStart = time;
+
+        int start = time;
+        int runFor = min(quantum, p.remaining);
+
+        time += runFor;
+        p.remaining -= runFor;
+
+        r.timeline.push_back(
+            {p.id, start, time}
+        );
+
+        enqueueArrivals();
+
+        if (p.remaining > 0) {
+            ready.push(i);
+        } else {
+            p.completion = time;
+            finished++;
+        }
+    }
+
+    calculateMetrics(r);
+    return r;
+}
+
+// =====================================================
+// GANTT CHART
+// =====================================================
+
+void showGantt(const Result& r) {
+    cout << "\nGANTT CHART\n\n";
+
+    for (const auto& s : r.timeline)
+        cout << "| " << setw(7) << left << s.pid;
+
+    cout << "|\n";
+
+    for (const auto& s : r.timeline)
+        cout << setw(9) << left << s.start;
+
+    cout << r.totalTime << "\n";
+}
+
+// =====================================================
+// RESULT DISPLAY
+// =====================================================
+
+void showResults(const Result& r) {
+    cout << "\n========== " << r.algorithm
+         << " RESULTS ==========\n";
+
+    cout << left
+         << setw(10) << "Process"
+         << setw(10) << "AT"
+         << setw(10) << "BT"
+         << setw(10) << "Priority"
+         << setw(10) << "CT"
+         << setw(10) << "TAT"
+         << setw(10) << "WT"
+         << setw(10) << "RT" << "\n";
+
+    cout << string(80, '-') << "\n";
+
+    for (const auto& p : r.processes) {
+        cout << left
+             << setw(10) << p.id
+             << setw(10) << p.arrival
+             << setw(10) << p.burst
+             << setw(10) << p.priority
+             << setw(10) << p.completion
+             << setw(10) << p.turnaround
+             << setw(10) << p.waiting
+             << setw(10) << p.response << "\n";
+    }
+
+    cout << fixed << setprecision(2);
+
+    cout << "\nAverage Waiting Time: "
+         << r.avgWT << "\n";
+
+    cout << "Average Turnaround Time: "
+         << r.avgTAT << "\n";
+
+    cout << "Average Response Time: "
+         << r.avgRT << "\n";
+
+    cout << "CPU Utilization: "
+         << r.utilization << "%\n";
+
+    cout << "CPU Busy Time: " << r.busyTime << "\n";
+    cout << "CPU Idle Time: " << r.idleTime << "\n";
+    cout << "Context Switches: "
+         << r.contextSwitches << "\n";
+
+    showGantt(r);
+}
+
+// =====================================================
+// LIVE SCHEDULING
+// =====================================================
+
+void liveScheduling(const Result& r) {
+    cout << "\n========== LIVE SCHEDULING ==========\n";
+
+    for (int t = 0; t < r.totalTime; t++) {
+        string cpu = "IDLE";
+
+        for (const auto& s : r.timeline) {
+            if (t >= s.start && t < s.end) {
+                cpu = s.pid;
+                break;
+            }
+        }
+
+        cout << "\nSimulation Time: " << t << "\n";
+        cout << "CPU: " << cpu << "\n";
+
+        cout << "Ready Queue: ";
+
+        for (const auto& p : r.processes) {
+            if (p.arrival <= t && p.completion > t &&
+                p.id != cpu) {
+                cout << p.id << " ";
+            }
+        }
+
+        cout << "\nCompleted: ";
+
+        for (const auto& p : r.processes) {
+            if (p.completion <= t)
+                cout << p.id << " ";
+        }
+
+        cout << "\n";
+
+        this_thread::sleep_for(
+            chrono::milliseconds(700)
+        );
+    }
+
+    cout << "\nAll processes completed!\n";
+}
+
+// =====================================================
+// RUN AND SAVE SIMULATION
+// =====================================================
+
+void runAndDisplay(Result r) {
+    showResults(r);
+
+    history.push_back(r);
+
+    cout << "\nStart live simulation? (1 = Yes, 0 = No): ";
+
+    int choice;
+    cin >> choice;
+
+    if (choice == 1)
+        liveScheduling(r);
+}
+
+// =====================================================
+// ALGORITHM COMPARISON
+// =====================================================
+
+void compareAlgorithms() {
+    if (processes.empty()) {
+        cout << "Add processes first.\n";
+        return;
+    }
+
+    int quantum = getInt(
+        "Enter Round Robin quantum: ", 1
+    );
+
+    vector<Result> results = {
+        FCFS(),
+        SJF(),
+        SRTF(),
+        PriorityNP(),
+        PriorityP(),
+        RoundRobin(quantum)
+    };
+
+    cout << "\n========== ALGORITHM COMPARISON ==========\n";
+
+    cout << left
+         << setw(28) << "Algorithm"
+         << setw(15) << "Avg WT"
+         << setw(15) << "Avg TAT"
+         << setw(15) << "Utilization" << "\n";
+
+    for (const auto& r : results) {
+        cout << left
+             << setw(28) << r.algorithm
+             << setw(15) << fixed << setprecision(2)
+             << r.avgWT
+             << setw(15) << r.avgTAT
+             << setw(15) << r.utilization << "\n";
+    }
+}
+
+// =====================================================
+// HISTORY
+// =====================================================
+
+void showHistory() {
+    if (history.empty()) {
+        cout << "No simulation history available.\n";
+        return;
+    }
+
+    cout << "\n========== SIMULATION HISTORY ==========\n";
+
+    for (int i = 0; i < (int)history.size(); i++) {
+        cout << i + 1 << ". "
+             << history[i].algorithm
+             << " | Avg WT: "
+             << history[i].avgWT
+             << " | Avg TAT: "
+             << history[i].avgTAT << "\n";
+    }
+}
+
+// =====================================================
+// MAIN MENU
+// =====================================================
+
+void showMenu() {
+    cout << "\n\n";
+    cout << "============================================\n";
+    cout << "       CPU SCHEDULING SIMULATOR\n";
+    cout << "============================================\n";
+
+    cout << "1.  Add Process\n";
+    cout << "2.  View Processes\n";
+    cout << "3.  Edit Process\n";
+    cout << "4.  Delete Process\n";
+    cout << "5.  Clear All Processes\n";
+    cout << "6.  FCFS Scheduling\n";
+    cout << "7.  SJF Scheduling\n";
+    cout << "8.  SRTF Scheduling\n";
+    cout << "9.  Priority Non-preemptive\n";
+    cout << "10. Priority Preemptive\n";
+    cout << "11. Round Robin\n";
+    cout << "12. Compare Algorithms\n";
+    cout << "13. Simulation History\n";
+    cout << "14. Exit\n";
+
+    cout << "============================================\n";
+}
+
+int main() {
+    int choice;
+
+    do {
+        showMenu();
+
+        choice = getInt("Enter your choice: ", 1);
+
+        switch (choice) {
+            case 1:
+                addProcess();
+                break;
+
+            case 2:
+                viewProcesses();
+                break;
+
+            case 3:
+                editProcess();
+                break;
+
+            case 4:
+                deleteProcess();
+                break;
+
+            case 5:
+                processes.clear();
+                cout << "All processes cleared.\n";
+                break;
+
+            case 6:
+                if (!processes.empty())
+                    runAndDisplay(FCFS());
+                else
+                    cout << "Add processes first.\n";
+                break;
+
+            case 7:
+                if (!processes.empty())
+                    runAndDisplay(SJF());
+                else
+                    cout << "Add processes first.\n";
+                break;
+
+            case 8:
+                if (!processes.empty())
+                    runAndDisplay(SRTF());
+                else
+                    cout << "Add processes first.\n";
+                break;
+
+            case 9:
+                if (!processes.empty())
+                    runAndDisplay(PriorityNP());
+                else
+                    cout << "Add processes first.\n";
+                break;
+
+            case 10:
+                if (!processes.empty())
+                    runAndDisplay(PriorityP());
+                else
+                    cout << "Add processes first.\n";
+                break;
+
+            case 11:
+                if (!processes.empty()) {
+                    int quantum = getInt(
+                        "Enter Time Quantum: ", 1
+                    );
+
+                    runAndDisplay(RoundRobin(quantum));
+                } else {
+                    cout << "Add processes first.\n";
+                }
+                break;
+
+            case 12:
+                compareAlgorithms();
+                break;
+
+            case 13:
+                showHistory();
+                break;
+
+            case 14:
+                cout << "Exiting simulator. Goodbye!\n";
+                break;
+
+            default:
+                cout << "Invalid choice.\n";
+        }
+
+    } while (choice != 14);
+
+    return 0;
+}
